@@ -1,0 +1,69 @@
+# Caddy sidecar for RunPod Serverless Load Balancer.
+#
+# Architecture
+# ------------
+# RunPod LB attaches to PUBLIC_PORT (default 8000) and probes GET /ping.
+# All non-/ping traffic is reverse-proxied verbatim to SGLang on PORT (default 30000).
+#
+# /ping behaviour
+# ---------------
+# We want the LB to queue requests during the 4-5 min cold start instead of
+# routing real traffic to a half-loaded engine. SGLang's OpenAI app registers
+# /v1/models only AFTER the engine is fully initialised (post weight-load
+# and CUDA-graph capture), so we use it as the readiness probe.
+#
+#   - 200 from /v1/models  -> 200 (ready)
+#   - 4xx/5xx              -> 204 (initialising; LB will queue)
+#   - connection refused   -> 204 (caddy starts before SGLang binds)
+#
+# 204 is the convention RunPod's LB treats as "not ready, please queue".
+
+{
+	auto_https off
+	admin off
+}
+
+:{$PUBLIC_PORT:8000} {
+	# Readiness probe: rewrite /ping -> /v1/models on the SGLang OpenAI app.
+	@ping path /ping /ping/*
+	handle @ping {
+		rewrite * /v1/models
+		reverse_proxy 127.0.0.1:{$PORT:30000} {
+			# Normalise non-2xx into 204 so the LB queues.
+			@notready status 4xx 5xx
+			handle_response @notready {
+				respond "initialising" 204
+			}
+		}
+	}
+
+	# Everything else: stream-friendly pass-through to SGLang.
+	handle {
+		reverse_proxy 127.0.0.1:{$PORT:30000} {
+			# SSE: never buffer.
+			flush_interval -1
+			# Cold-start can be slow; long upstream timeouts.
+			transport http {
+				dial_timeout 30s
+				read_timeout 1h
+				write_timeout 1h
+				response_header_timeout 1h
+			}
+		}
+	}
+
+	# Convert connection-refused on /ping into 204 so the LB queues
+	# during the brief window before SGLang binds :30000.
+	handle_errors {
+		@ping_err path /ping /ping/*
+		handle @ping_err {
+			respond "initialising" 204
+		}
+	}
+
+	log {
+		output stdout
+		format console
+		level WARN
+	}
+}

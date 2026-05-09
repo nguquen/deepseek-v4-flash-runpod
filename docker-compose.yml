@@ -1,0 +1,36 @@
+# Local dev for DeepSeek-V4-Flash on a 5090 / 4090 / H100 box.
+# RunPod uses the same image but only port 8000 (Caddy) and the
+# RunPod platform manages volumes + GPU.
+
+services:
+  dsv4-flash:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: deepseek-v4-flash-runpod:local
+    runtime: nvidia
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "8000:8000"     # Caddy (LB-equivalent, with /ping shim)
+      - "30000:30000"   # SGLang OpenAI app (direct, for debugging)
+    volumes:
+      - ./models:/data/models
+      - ./logs:/data/logs
+    shm_size: "64gb"
+    ipc: host
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    # Default CMD is "serve". To pre-populate weights:
+    #   docker compose run --rm dsv4-flash download
+    # To get a shell:
+    #   docker compose run --rm --entrypoint bash dsv4-flash
